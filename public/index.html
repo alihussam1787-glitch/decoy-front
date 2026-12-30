@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en" dir="ltr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#070d10" />
+  <title>Decoy Front — Tactical Radar</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Top Bar -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="status-dot" id="connDot" aria-hidden="true"></span>
+        <div>
+          <h1 class="brand-title">DECOY FRONT</h1>
+          <span class="brand-sub" id="connText">CONNECTING...</span>
+        </div>
+      </div>
+      <div class="topbar-meta" id="roomBadge" hidden>
+        <span class="room-label">ROOM</span>
+        <strong id="roomCodeDisplay">----</strong>
+        <button type="button" id="copyCodeBtn" class="btn btn-ghost btn-xs">COPY</button>
+      </div>
+    </header>
+
+    <!-- LOBBY VIEW -->
+    <main id="lobbyView" class="view active">
+      <section class="panel lobby-card">
+        <div class="panel-head">
+          <h2>COMMAND LOBBY</h2>
+          <span class="chip">2–4 PLAYERS</span>
+        </div>
+
+        <label class="field">
+          <span>Callsign</span>
+          <input id="nameInput" type="text" maxlength="16" placeholder="e.g. Viper-01" autocomplete="nickname" />
+        </label>
+
+        <div class="lobby-actions">
+          <button type="button" id="createRoomBtn" class="btn btn-primary">CREATE ROOM</button>
+
+          <div class="join-row">
+            <input
+              id="joinCodeInput"
+              type="text"
+              maxlength="4"
+              placeholder="4-CHAR CODE"
+              class="code-input"
+              autocapitalize="characters"
+              spellcheck="false"
+            />
+            <button type="button" id="joinRoomBtn" class="btn btn-secondary">JOIN</button>
+          </div>
+        </div>
+
+        <div id="lobbyError" class="alert" role="alert" hidden></div>
+      </section>
+
+      <section class="panel room-card" id="roomRosterCard" hidden>
+        <div class="panel-head">
+          <h3>SQUAD ROSTER</h3>
+          <span id="playerCountText" class="chip">0 / 4</span>
+        </div>
+        <ul id="playerList" class="roster-list"></ul>
+
+        <div class="roster-footer">
+          <button type="button" id="leaveRoomBtn" class="btn btn-ghost">LEAVE</button>
+          <button type="button" id="startGameBtn" class="btn btn-primary" disabled>DEPLOY MATCH</button>
+        </div>
+      </section>
+    </main>
+
+    <!-- GAME VIEW -->
+    <main id="gameView" class="view">
+      <section class="hud-strip">
+        <div class="hud-stat">
+          <span class="hud-label">PHASE</span>
+          <strong id="phaseText">RECON</strong>
+        </div>
+        <div class="hud-stat">
+          <span class="hud-label">CREDITS</span>
+          <strong id="creditsText">100</strong>
+        </div>
+        <div class="hud-stat">
+          <span class="hud-label">HP</span>
+          <strong id="hpText">100</strong>
+        </div>
+        <div class="hud-stat">
+          <span class="hud-label">TIMER</span>
+          <strong id="timerText">--</strong>
+        </div>
+      </section>
+
+      <section class="radar-wrap">
+        <canvas id="radarCanvas" aria-label="Tactical Radar Map"></canvas>
+        <div class="radar-overlay-tag" id="modeHint">TAP RADAR: MOVE</div>
+      </section>
+
+      <section class="controls-dock">
+        <div class="action-row" role="group" aria-label="Tactical Actions">
+          <button type="button" class="cmd-btn active" data-cmd="move">
+            <span class="cmd-key">MOVE</span>
+            <small>Shift unit</small>
+          </button>
+          <button type="button" class="cmd-btn" data-cmd="decoy">
+            <span class="cmd-key">DECOY</span>
+            <small>Fake blip</small>
+          </button>
+          <button type="button" class="cmd-btn" data-cmd="scan">
+            <span class="cmd-key">SCAN</span>
+            <small>Sweep ping</small>
+          </button>
+          <button type="button" class="cmd-btn cmd-danger" data-cmd="strike">
+            <span class="cmd-key">STRIKE</span>
+            <small>Lock &amp; fire</small>
+          </button>
+        </div>
+
+        <div class="secondary-row">
+          <button type="button" id="endTurnBtn" class="btn btn-secondary btn-sm">END TURN</button>
+          <button type="button" id="exitMatchBtn" class="btn btn-ghost btn-sm">LOBBY</button>
+        </div>
+      </section>
+
+      <section class="intel-log">
+        <div class="intel-head">COMMS / INTEL</div>
+        <ul id="intelList" class="intel-list"></ul>
+      </section>
+    </main>
+
+    <!-- END MODAL -->
+    <div id="endModal" class="modal" hidden>
+      <div class="modal-card">
+        <h2 id="endTitle">MISSION COMPLETE</h2>
+        <p id="endSummary">Match results recorded by server.</p>
+        <button type="button" id="backToLobbyBtn" class="btn btn-primary">RETURN TO LOBBY</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script type="module" src="/client.js"></script>
+</body>
+</html>
