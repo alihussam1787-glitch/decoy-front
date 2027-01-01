@@ -1,4 +1,3 @@
-server.js
 'use strict';
 
 const express = require('express');
@@ -12,7 +11,6 @@ const httpServer = http.createServer(app);
 const io = new Server(httpServer, {
   maxHttpBufferSize: 16 * 1024,
   perMessageDeflate: false,
-  // When configured, reject browser handshakes from other origins.
   allowRequest: (req, cb) => cb(null, !process.env.APP_ORIGIN ||
     !req.headers.origin || req.headers.origin === process.env.APP_ORIGIN)
 });
@@ -65,18 +63,18 @@ function layout(n) {
     grid: 'hex', radius: 5,
     spawns: [cell(5, 0), cell(-5, 5), cell(0, -5)],
     zones: [cell(2, 0), cell(-2, 2), cell(0, -2), cell(0, 0)]
-      .map(p => ({ ...p, value: 1 }))
+      .map(p => ({ ...p, value: 1, owner: null }))
   };
   return {
     grid: 'square', radius: 5,
     spawns: n === 2 ? [cell(-5, 0), cell(5, 0)] :
       [cell(-5, -5), cell(5, -5), cell(5, 5), cell(-5, 5)],
     zones: n === 2 ?
-      [cell(0, -3), cell(0, 0), cell(0, 3)].map(p => ({ ...p, value: 1 })) :
+      [cell(0, -3), cell(0, 0), cell(0, 3)].map(p => ({ ...p, value: 1, owner: null })) :
       [
         ...[cell(-3, 0), cell(0, -3), cell(3, 0), cell(0, 3)]
-          .map(p => ({ ...p, value: 1 })),
-        { x: 0, y: 0, value: 3 }
+          .map(p => ({ ...p, value: 1, owner: null })),
+        { x: 0, y: 0, value: 3, owner: null }
       ]
   };
 }
@@ -137,11 +135,14 @@ function snapshot(r, p) {
       contacts.push({ id: u.id, owner: u.owner, ...pos(u) });
     }
   }
-  // Do not leak the insertion order of the privately purchased unit classes.
   contacts.sort((a, b) => a.id.localeCompare(b.id));
   return {
     ...base, turn: r.turn, deadline: r.deadline,
-    map: { grid: r.map.grid, radius: r.map.radius, zones: r.map.zones },
+    map: {
+      grid: r.map.grid,
+      radius: r.map.radius,
+      zones: r.map.zones.map(z => ({ x: z.x, y: z.y, value: z.value, owner: z.owner ?? null }))
+    },
     own: {
       credits: p.credits, scans: p.scans, hq: p.hq, units: ownUnits,
       plan: p.plan, scanCenter: p.scanCenter
@@ -165,6 +166,7 @@ function armTurn(r) {
 
 function start(r) {
   r.map = layout(r.players.size);
+  r.map.zones = r.map.zones.map(z => ({ ...z, owner: null }));
   members(r).forEach((p, i) => {
     const cells = homeCells(r.map, r.map.spawns[i]);
     const choose = () => cells[randomInt(cells.length)];
@@ -222,17 +224,16 @@ function resolveTurn(r) {
   const shots = [], damage = new Map(), blasts = new Map(), hits = new Map();
   const exposed = new Set();
 
-  // Orders were validated against an immutable planning board.
-  // No competing move or deployment can displace another unit.
   for (const p of players) {
     p.events = [];
     p.scanCenter = p.plan.scan;
     if (p.scanCenter) p.scans--;
     for (const a of p.plan.orders) {
       const u = r.units.get(a.unitId);
+      if (!u) continue;
       if (a.action === 'move') Object.assign(u, pos(a));
       if (a.action === 'deploy') {
-        p.credits -= R.COST[a.kind];
+        p.credits = Math.max(0, p.credits - R.COST[a.kind]);
         addUnit(r, p.id, a.kind, a);
       }
       if (a.action === 'fire') shots.push({ owner: p.id, ...pos(a) });
@@ -240,7 +241,6 @@ function resolveTurn(r) {
     p.plan = emptyPlan();
   }
 
-  // Freeze observers before casualties: a destroyed sensor can report its last hit.
   const observers = new Map(players.map(p => [p.id, coverage(r, p)]));
   for (const shot of shots) {
     blasts.set(key(shot), pos(shot));
@@ -253,6 +253,7 @@ function resolveTurn(r) {
   }
   for (const [id, amount] of damage) {
     const u = r.units.get(id);
+    if (!u) continue;
     u.hp -= amount;
     if (u.hp <= 0) r.units.delete(id);
   }
@@ -273,7 +274,14 @@ function resolveTurn(r) {
   for (const z of r.map.zones) {
     const owners = new Set([...r.units.values()]
       .filter(u => u.kind === 'tank' && same(u, z)).map(u => u.owner));
-    if (owners.size === 1) r.players.get([...owners][0]).score += z.value;
+    if (owners.size === 1) {
+      z.owner = [...owners][0];
+    } else if (owners.size > 1) {
+      z.owner = null;
+    }
+    if (z.owner && r.players.has(z.owner)) {
+      r.players.get(z.owner).score += z.value;
+    }
   }
 
   if (r.turn === R.TURNS) {
@@ -400,7 +408,6 @@ io.on('connection', s => {
   handle('turn:plan', b => {
     const [r, p] = seat();
     p.plan = validatePlan(r, p, b);
-    // No public readiness indicator or plan broadcast.
   });
 
   s.on('disconnect', () => {
@@ -412,7 +419,6 @@ io.on('connection', s => {
       if (!r.players.size) return destroyRoom(r);
       if (r.hostId === p.id) r.hostId = r.players.keys().next().value;
     } else {
-      // Fail closed: no unattended orders execute during reconnect grace.
       p.plan = emptyPlan();
       p.resumeUntil = Date.now() + R.RECONNECT_MS;
       p.grace = setTimeout(() => {
