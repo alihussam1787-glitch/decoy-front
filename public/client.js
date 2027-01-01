@@ -16,6 +16,15 @@ const EVT = {
   INTEL_LOG: EVENTS.INTEL_LOG || "intel:log",
 };
 
+// 4 fixed team colors: Blue, Red, Yellow, Green
+const TEAM_PALETTE = [
+  { name: "BLUE", hex: "#2563eb", fill: "rgba(37, 99, 235, 0.28)" },
+  { name: "RED", hex: "#dc2626", fill: "rgba(220, 38, 38, 0.28)" },
+  { name: "YELLOW", hex: "#eab308", fill: "rgba(234, 179, 8, 0.28)" },
+  { name: "GREEN", hex: "#16a34a", fill: "rgba(22, 163, 74, 0.28)" },
+];
+const NEUTRAL_ZONE = { name: "NEUTRAL", hex: "#6b7280", fill: "rgba(107, 114, 128, 0.16)" };
+
 const socket = io({
   transports: ["websocket", "polling"],
   reconnectionAttempts: 8,
@@ -25,12 +34,19 @@ const state = {
   myId: null,
   roomCode: null,
   isHost: false,
+  phase: "lobby",
+  turn: 0,
+  deadline: null,
   players: [],
+  teamByPlayerId: new Map(),
   command: "move",
   target: null,
   sweepAngle: 0,
   world: {
-    gridSize: 12,
+    grid: "square",
+    radius: 5,
+    gridSize: 11,
+    zones: [],
     phase: "RECON",
     credits: 100,
     hp: 100,
@@ -39,10 +55,10 @@ const state = {
     blips: [],
     pings: [],
     strikes: [],
+    winners: [],
   },
 };
 
-// DOM references
 const el = {
   connDot: document.getElementById("connDot"),
   connText: document.getElementById("connText"),
@@ -78,9 +94,20 @@ const el = {
 
 const ctx = el.radarCanvas.getContext("2d");
 
-// Restore saved callsign
 const savedName = localStorage.getItem("df_callsign");
 if (savedName) el.nameInput.value = savedName;
+
+function rebuildTeamMap(players) {
+  state.teamByPlayerId.clear();
+  players.forEach((p, idx) => {
+    if (p?.id) state.teamByPlayerId.set(p.id, TEAM_PALETTE[idx % TEAM_PALETTE.length]);
+  });
+}
+
+function getTeam(ownerId) {
+  if (!ownerId) return NEUTRAL_ZONE;
+  return state.teamByPlayerId.get(ownerId) || NEUTRAL_ZONE;
+}
 
 function setView(viewName) {
   el.lobbyView.classList.toggle("active", viewName === "lobby");
@@ -119,24 +146,6 @@ function normalizeCode(raw) {
   return (raw || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 4);
 }
 
-function renderRoster() {
-  const count = state.players.length;
-  el.playerCountText.textContent = `${count} / 4`;
-  el.playerList.innerHTML = "";
-
-  for (const p of state.players) {
-    const li = document.createElement("li");
-    li.className = "roster-item";
-    const tags = [p.isHost ? "HOST" : null, p.id === state.myId ? "YOU" : null].filter(Boolean).join(" · ");
-    li.innerHTML = `<span>${escapeHtml(p.name || p.id)}</span><span class="chip">${tags || "READY"}</span>`;
-    el.playerList.appendChild(li);
-  }
-
-  const me = state.players.find((p) => p.id === state.myId);
-  state.isHost = Boolean(me?.isHost);
-  el.startGameBtn.disabled = !(state.isHost && count >= 2 && count <= 4);
-}
-
 function escapeHtml(str) {
   return String(str)
     .replaceAll("&", "&amp;")
@@ -145,10 +154,42 @@ function escapeHtml(str) {
     .replaceAll('"', "&quot;");
 }
 
+function renderRoster() {
+  const count = state.players.length;
+  el.playerCountText.textContent = `${count} / 4`;
+  el.playerList.innerHTML = "";
+
+  for (const p of state.players) {
+    const team = getTeam(p.id);
+    const li = document.createElement("li");
+    li.className = "roster-item";
+    const tags = [
+      team.name,
+      p.isHost || p.id === state.hostId ? "HOST" : null,
+      p.id === state.myId ? "YOU" : null,
+      typeof p.score === "number" ? `PTS:${p.score}` : null,
+    ].filter(Boolean).join(" · ");
+
+    li.innerHTML = `
+      <span style="display:inline-flex;align-items:center;gap:8px;">
+        <span style="width:10px;height:10px;border-radius:999px;background:${team.hex};display:inline-block;"></span>
+        ${escapeHtml(p.name || p.id)}
+      </span>
+      <span class="chip" style="border-color:${team.hex};color:${team.hex};">${tags || "READY"}</span>
+    `;
+    el.playerList.appendChild(li);
+  }
+
+  state.isHost = Boolean(state.hostId && state.hostId === state.myId);
+  el.startGameBtn.disabled = !(state.isHost && count >= 2 && count <= 4);
+}
+
 function applyRoomState(payload) {
   if (!payload) return;
   state.roomCode = payload.code || payload.roomCode || state.roomCode;
+  state.hostId = payload.hostId ?? state.hostId;
   state.players = Array.isArray(payload.players) ? payload.players : [];
+  rebuildTeamMap(state.players);
 
   if (state.roomCode) {
     el.roomBadge.hidden = false;
@@ -162,8 +203,85 @@ function applyRoomState(payload) {
   }
 }
 
+function applyServerSnapshot(payload) {
+  if (!payload) return;
+  state.myId = payload.selfId || state.myId;
+  state.roomCode = payload.code || state.roomCode;
+  state.hostId = payload.hostId ?? state.hostId;
+  state.phase = payload.phase || state.phase;
+  state.turn = payload.turn ?? state.turn;
+  state.deadline = payload.deadline ?? null;
+
+  if (Array.isArray(payload.players)) {
+    state.players = payload.players;
+    rebuildTeamMap(state.players);
+    renderRoster();
+  }
+
+  if (state.roomCode) {
+    el.roomBadge.hidden = false;
+    el.roomCodeDisplay.textContent = state.roomCode;
+  }
+
+  if (payload.phase === "lobby") {
+    setView("lobby");
+    return;
+  }
+
+  const w = state.world;
+  if (payload.map) {
+    w.grid = payload.map.grid || "square";
+    w.radius = Number.isFinite(payload.map.radius) ? payload.map.radius : 5;
+    w.gridSize = w.radius * 2 + 1;
+    w.zones = Array.isArray(payload.map.zones) ? payload.map.zones : [];
+  }
+
+  const ownUnits = Array.isArray(payload.own?.units)
+    ? payload.own.units.map((u) => ({ ...u, ownerId: state.myId }))
+    : [];
+  const contactUnits = Array.isArray(payload.contacts)
+    ? payload.contacts.map((c) => ({ ...c, ownerId: c.owner, kind: "contact" }))
+    : [];
+  w.units = [...ownUnits, ...contactUnits];
+
+  w.phase = payload.turn ? `T${payload.turn} · ${String(payload.phase).toUpperCase()}` : String(payload.phase || "PLAY").toUpperCase();
+  if (typeof payload.own?.credits === "number") w.credits = payload.own.credits;
+
+  const me = state.players.find((p) => p.id === state.myId);
+  if (me && typeof me.score === "number") w.hp = me.score;
+
+  w.timer = payload.deadline ? Math.max(0, (payload.deadline - Date.now()) / 1000) : null;
+  w.winners = Array.isArray(payload.winners) ? payload.winners : [];
+
+  if (Array.isArray(payload.events)) {
+    w.strikes = payload.events.filter((ev) => ev.type === "explosion" || ev.type === "hit");
+  }
+
+  el.phaseText.textContent = w.phase;
+  el.creditsText.textContent = String(w.credits);
+  el.hpText.textContent = String(w.hp);
+  el.timerText.textContent = w.timer == null ? "--" : `${Math.ceil(w.timer)}s`;
+
+  setView("game");
+
+  if (payload.phase === "finished") {
+    const names = w.winners.map((id) => {
+      const p = state.players.find((pl) => pl.id === id);
+      const t = getTeam(id);
+      return `${p?.name || id} (${t.name})`;
+    });
+    el.endTitle.textContent = w.winners.includes(state.myId) ? "VICTORY" : "MATCH OVER";
+    el.endSummary.textContent = names.length ? `Winners: ${names.join(", ")}` : "Match finished.";
+    el.endModal.hidden = false;
+  }
+}
+
 function applyGameState(payload) {
   if (!payload) return;
+  if (payload.map && payload.own) {
+    applyServerSnapshot(payload);
+    return;
+  }
   const w = state.world;
   w.gridSize = payload.gridSize || w.gridSize;
   w.phase = payload.phase || w.phase;
@@ -189,7 +307,7 @@ function applyGameState(payload) {
 
 // Socket lifecycle
 socket.on("connect", () => {
-  state.myId = socket.id;
+  state.myId = state.myId || socket.id;
   el.connDot.className = "status-dot online";
   el.connText.textContent = "ONLINE";
 });
@@ -199,6 +317,7 @@ socket.on("disconnect", () => {
   el.connText.textContent = "OFFLINE";
 });
 
+socket.on("state", applyServerSnapshot);
 socket.on(EVT.ROOM_STATE, applyRoomState);
 socket.on("room:update", applyRoomState);
 
@@ -218,7 +337,7 @@ socket.on(EVT.GAME_START, (payload) => {
   }
   if (payload?.state) applyGameState(payload.state);
   setView("game");
-  pushIntel("Match deployed. Server authoritative link active.");
+  pushIntel("Match deployed.");
 });
 
 socket.on(EVT.GAME_STATE, applyGameState);
@@ -239,7 +358,9 @@ socket.on(EVT.GAME_OVER, (payload) => {
 // Lobby UI events
 el.createRoomBtn.addEventListener("click", () => {
   showError("");
-  socket.emit(EVT.ROOM_CREATE, { name: getCallsign(), maxPlayers: 4 });
+  socket.emit(EVT.ROOM_CREATE, { name: getCallsign(), maxPlayers: 4 }, (res) => {
+    if (res && !res.ok) showError(res.error);
+  });
 });
 
 el.joinRoomBtn.addEventListener("click", () => {
@@ -250,7 +371,9 @@ el.joinRoomBtn.addEventListener("click", () => {
     return;
   }
   showError("");
-  socket.emit(EVT.ROOM_JOIN, { code, name: getCallsign() });
+  socket.emit(EVT.ROOM_JOIN, { code, name: getCallsign() }, (res) => {
+    if (res && !res.ok) showError(res.error);
+  });
 });
 
 el.copyCodeBtn.addEventListener("click", async () => {
@@ -274,7 +397,9 @@ el.leaveRoomBtn.addEventListener("click", () => {
 });
 
 el.startGameBtn.addEventListener("click", () => {
-  socket.emit(EVT.GAME_START, { code: state.roomCode });
+  socket.emit("lobby:start", {}, (res) => {
+    if (res && !res.ok) showError(res.error);
+  });
 });
 
 // Command dock events
@@ -295,20 +420,18 @@ for (const btn of cmdButtons) {
 }
 
 el.endTurnBtn.addEventListener("click", () => {
-  socket.emit(EVT.GAME_END_TURN, { code: state.roomCode });
-  pushIntel("Turn submitted to server.");
+  socket.emit("turn:plan", { turn: state.turn, orders: [], scan: null }, (res) => {
+    if (res && !res.ok) pushIntel(`PLAN ERROR: ${res.error}`);
+    else pushIntel("Turn plan submitted.");
+  });
 });
 
-el.exitMatchBtn.addEventListener("click", () => {
-  setView("lobby");
-});
-
+el.exitMatchBtn.addEventListener("click", () => setView("lobby"));
 el.backToLobbyBtn.addEventListener("click", () => {
   el.endModal.hidden = true;
   setView("lobby");
 });
 
-// Canvas sizing & tap-to-target
 function resizeCanvas() {
   const rect = el.radarCanvas.getBoundingClientRect();
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -322,38 +445,44 @@ function resizeCanvas() {
 
 window.addEventListener("resize", resizeCanvas);
 
+function coordToCanvas(x, y, w, h) {
+  const r = state.world.radius || 5;
+  const span = r * 2 + 1;
+  const cellW = w / span;
+  const cellH = h / span;
+  const gx = x + r;
+  const gy = y + r;
+  return {
+    cx: (gx + 0.5) * cellW,
+    cy: (gy + 0.5) * cellH,
+    cellW,
+    cellH,
+  };
+}
+
 el.radarCanvas.addEventListener("pointerdown", (e) => {
   const rect = el.radarCanvas.getBoundingClientRect();
   const nx = (e.clientX - rect.left) / rect.width;
   const ny = (e.clientY - rect.top) / rect.height;
-  const grid = state.world.gridSize;
-  const x = Math.max(0, Math.min(grid - 1, Math.floor(nx * grid)));
-  const y = Math.max(0, Math.min(grid - 1, Math.floor(ny * grid)));
-
+  const r = state.world.radius || 5;
+  const span = r * 2 + 1;
+  const x = Math.max(-r, Math.min(r, Math.floor(nx * span) - r));
+  const y = Math.max(-r, Math.min(r, Math.floor(ny * span) - r));
   state.target = { x, y, type: state.command, at: performance.now() };
-
-  socket.emit(EVT.GAME_ACTION, {
-    code: state.roomCode,
-    type: state.command,
-    x,
-    y,
-  });
-
   pushIntel(`${state.command.toUpperCase()} -> (${x}, ${y})`);
 });
 
-// Radar render loop
 function drawRadar() {
   resizeCanvas();
   const w = el.radarCanvas.width;
   const h = el.radarCanvas.height;
-  const grid = state.world.gridSize;
-  const cellW = w / grid;
-  const cellH = h / grid;
+  const r = state.world.radius || 5;
+  const span = r * 2 + 1;
+  const cellW = w / span;
+  const cellH = h / span;
 
   ctx.clearRect(0, 0, w, h);
 
-  // Dark radar background
   const grad = ctx.createRadialGradient(w * 0.5, h * 0.5, 10, w * 0.5, h * 0.5, Math.max(w, h) * 0.65);
   grad.addColorStop(0, "#0b2019");
   grad.addColorStop(1, "#050b0e");
@@ -363,38 +492,49 @@ function drawRadar() {
   // Grid lines
   ctx.strokeStyle = "rgba(34, 229, 132, 0.14)";
   ctx.lineWidth = 1;
-  for (let i = 0; i <= grid; i++) {
-    const gx = i * cellW;
-    const gy = i * cellH;
+  for (let i = 0; i <= span; i++) {
     ctx.beginPath();
-    ctx.moveTo(gx, 0);
-    ctx.lineTo(gx, h);
+    ctx.moveTo(i * cellW, 0);
+    ctx.lineTo(i * cellW, h);
     ctx.stroke();
 
     ctx.beginPath();
-    ctx.moveTo(0, gy);
-    ctx.lineTo(w, gy);
+    ctx.moveTo(0, i * cellH);
+    ctx.lineTo(w, i * cellH);
     ctx.stroke();
   }
 
-  // Range rings
-  ctx.strokeStyle = "rgba(34, 229, 132, 0.22)";
-  const cx = w * 0.5;
-  const cy = h * 0.5;
+  // Control zones colored by owner (Blue / Red / Yellow / Green / Neutral Gray)
+  for (const z of state.world.zones) {
+    const team = getTeam(z.owner);
+    const { cx, cy } = coordToCanvas(z.x, z.y, w, h);
+    const rad = Math.min(cellW, cellH) * 0.44;
+
+    ctx.fillStyle = team.fill;
+    ctx.strokeStyle = team.hex;
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.fillStyle = "#f8fafc";
+    ctx.font = `bold ${Math.max(11, Math.floor(rad * 0.72))}px sans-serif`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(`+${z.value || 1}`, cx, cy);
+  }
+
+  // Sweep beam
+  const centerX = w * 0.5;
+  const centerY = h * 0.5;
   const maxR = Math.min(w, h) * 0.46;
-  for (const r of [0.33, 0.66, 1]) {
-    ctx.beginPath();
-    ctx.arc(cx, cy, maxR * r, 0, Math.PI * 2);
-    ctx.stroke();
-  }
-
-  // Rotating sweep beam
   state.sweepAngle = (state.sweepAngle + 0.018) % (Math.PI * 2);
   ctx.save();
-  ctx.translate(cx, cy);
+  ctx.translate(centerX, centerY);
   ctx.rotate(state.sweepAngle);
   const sweepGrad = ctx.createLinearGradient(0, 0, maxR, 0);
-  sweepGrad.addColorStop(0, "rgba(34, 229, 132, 0.26)");
+  sweepGrad.addColorStop(0, "rgba(34, 229, 132, 0.22)");
   sweepGrad.addColorStop(1, "rgba(34, 229, 132, 0)");
   ctx.fillStyle = sweepGrad;
   ctx.beginPath();
@@ -404,50 +544,41 @@ function drawRadar() {
   ctx.fill();
   ctx.restore();
 
-  // Blips / Decoys
-  for (const b of state.world.blips) {
-    const bx = (b.x + 0.5) * cellW;
-    const by = (b.y + 0.5) * cellH;
-    ctx.strokeStyle = b.isDecoy ? "#f5b942" : "#22e584";
-    ctx.lineWidth = 2;
+  // Units colored by team
+  for (const u of state.world.units) {
+    const team = getTeam(u.ownerId);
+    const { cx, cy } = coordToCanvas(u.x, u.y, w, h);
+    const rad = Math.min(cellW, cellH) * 0.27;
+
+    ctx.fillStyle = team.hex;
+    ctx.strokeStyle = "#ffffff";
+    ctx.lineWidth = u.ownerId === state.myId ? 2 : 1;
     ctx.beginPath();
-    ctx.arc(bx, by, Math.min(cellW, cellH) * 0.34, 0, Math.PI * 2);
+    ctx.arc(cx, cy, rad, 0, Math.PI * 2);
+    ctx.fill();
     ctx.stroke();
   }
 
-  // Units
-  for (const u of state.world.units) {
-    const ux = (u.x + 0.5) * cellW;
-    const uy = (u.y + 0.5) * cellH;
-    const mine = u.ownerId === state.myId;
-    ctx.fillStyle = mine ? "#22e584" : "#ff4d5a";
-    ctx.beginPath();
-    ctx.arc(ux, uy, Math.min(cellW, cellH) * 0.28, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Strike markers
+  // Strikes
   for (const s of state.world.strikes) {
-    const sx = (s.x + 0.5) * cellW;
-    const sy = (s.y + 0.5) * cellH;
-    const r = Math.min(cellW, cellH) * 0.45;
+    const { cx, cy } = coordToCanvas(s.x, s.y, w, h);
+    const rad = Math.min(cellW, cellH) * 0.42;
     ctx.strokeStyle = "#ff4d5a";
     ctx.lineWidth = 2;
     ctx.beginPath();
-    ctx.moveTo(sx - r, sy - r);
-    ctx.lineTo(sx + r, sy + r);
-    ctx.moveTo(sx + r, sy - r);
-    ctx.lineTo(sx - r, sy + r);
+    ctx.moveTo(cx - rad, cy - rad);
+    ctx.lineTo(cx + rad, cy + rad);
+    ctx.moveTo(cx + rad, cy - rad);
+    ctx.lineTo(cx - rad, cy + rad);
     ctx.stroke();
   }
 
-  // Local target reticle
+  // Target reticle
   if (state.target && performance.now() - state.target.at < 2500) {
-    const tx = (state.target.x + 0.5) * cellW;
-    const ty = (state.target.y + 0.5) * cellH;
-    ctx.strokeStyle = state.target.type === "strike" ? "#ff4d5a" : "#dceef2";
+    const { cx, cy } = coordToCanvas(state.target.x, state.target.y, w, h);
+    ctx.strokeStyle = "#dceef2";
     ctx.lineWidth = 2;
-    ctx.strokeRect(tx - cellW * 0.45, ty - cellH * 0.45, cellW * 0.9, cellH * 0.9);
+    ctx.strokeRect(cx - cellW * 0.45, cy - cellH * 0.45, cellW * 0.9, cellH * 0.9);
   }
 
   requestAnimationFrame(drawRadar);
